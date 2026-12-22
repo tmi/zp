@@ -1,0 +1,121 @@
+# CS13 torch portability -- see readme.md
+#
+# Architectures: cpu | rtx | volta | hopper | blackwell
+# Each step runs in its own virtualenv (.venvs/<extra>) with the matching torch build:
+#   train-cpu   torch 2.16 CPU            train-cu132  torch 2.16 CUDA 13.2 (rtx, hopper)
+#   infer-cpu   torch 2.14 CPU            infer-cu126  torch 2.14 CUDA 12.6 (volta, rtx)
+#                                         infer-cu130  torch 2.14 CUDA 13.0 (hopper, blackwell/Spark aarch64)
+# Override the env choice with TRAIN_ENV=... / INFER_ENV=... (e.g. for an older driver).
+
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+runs := "runs"
+exported := "exported"
+
+_helpers := '''
+train_env() { [ -n "${TRAIN_ENV:-}" ] && { echo "$TRAIN_ENV"; return; }
+  case "$1" in cpu) echo train-cpu;; rtx|hopper) echo train-cu132;;
+    *) echo "no training environment for '$1' (trainable: cpu, rtx, hopper)" >&2; exit 2;; esac; }
+infer_env() { [ -n "${INFER_ENV:-}" ] && { echo "$INFER_ENV"; return; }
+  case "$1" in cpu) echo infer-cpu;; rtx|volta) echo infer-cu126;; hopper|blackwell) echo infer-cu130;;
+    *) echo "unknown architecture '$1'" >&2; exit 2;; esac; }
+run_in() { local env="$1"; shift; UV_PROJECT_ENVIRONMENT=".venvs/$env" uv run --quiet --extra "$env" "$@"; }
+'''
+
+default:
+    @just --list
+
+# ---------------------------------------------------------------- CPU-only (development) ---
+
+# Create the two CPU environments (torch 2.16 for training, torch 2.14 for export/inference)
+sync:
+    UV_PROJECT_ENVIRONMENT=.venvs/train-cpu uv sync --quiet --extra train-cpu
+    UV_PROJECT_ENVIRONMENT=.venvs/infer-cpu uv sync --quiet --extra infer-cpu
+
+# Lint, type check, and run tests under both torch versions
+val: sync
+    UV_PROJECT_ENVIRONMENT=.venvs/train-cpu uv run --quiet --extra train-cpu ruff check .
+    UV_PROJECT_ENVIRONMENT=.venvs/train-cpu uv run --quiet --extra train-cpu ruff format --check .
+    UV_PROJECT_ENVIRONMENT=.venvs/train-cpu uv run --quiet --extra train-cpu ty check src tests
+    UV_PROJECT_ENVIRONMENT=.venvs/infer-cpu uv run --quiet --extra infer-cpu ty check src tests
+    UV_PROJECT_ENVIRONMENT=.venvs/train-cpu uv run --quiet --extra train-cpu pytest -q
+    UV_PROJECT_ENVIRONMENT=.venvs/infer-cpu uv run --quiet --extra infer-cpu pytest -q
+
+# Full CPU flows: cpu->cpu train/export/import/inference, cross-version export, simulated hopper->volta
+e2e: sync e2e-cpu e2e-cross-version e2e-sim
+
+# Train (torch 2.16) -> export (torch 2.14) -> import -> inference, all on CPU
+e2e-cpu:
+    just train cpu
+    just export cpu cpu {{runs}}/cpu {{exported}}/cpu-to-cpu
+    just import cpu {{exported}}/cpu-to-cpu
+    just inference cpu {{exported}}/cpu-to-cpu --min-skill 0.05
+
+# Secondary path: export with torch 2.16, load with torch 2.14
+e2e-cross-version:
+    just export-latest cpu cpu {{runs}}/cpu {{exported}}/cpu-to-cpu-torch2.16
+    just import cpu {{exported}}/cpu-to-cpu-torch2.16
+
+# Hopper -> Volta/Blackwell fixes, simulated on CPU (FP8 via CPU _scaled_mm, bf16 autocast on CPU).
+# Uses the CPU torch builds for every step (TRAIN_ENV/INFER_ENV overrides).
+e2e-sim:
+    TRAIN_ENV=train-cpu just train hopper --out {{runs}}/hopper-sim --device cpu --steps 5 --batch-size 2 --train-len 60 --val-len 20 --log-every 1
+    # without fixes the checker must reject the artifact for volta
+    ! just export hopper volta {{runs}}/hopper-sim {{exported}}/hopper-sim-to-volta-nofix --no-fix
+    just export hopper volta {{runs}}/hopper-sim {{exported}}/hopper-sim-to-volta
+    INFER_ENV=infer-cpu just import volta {{exported}}/hopper-sim-to-volta --device cpu
+    INFER_ENV=infer-cpu just inference volta {{exported}}/hopper-sim-to-volta --device cpu --n-init 4 --n-lead 4
+    just export hopper blackwell {{runs}}/hopper-sim {{exported}}/hopper-sim-to-blackwell
+    INFER_ENV=infer-cpu just import blackwell {{exported}}/hopper-sim-to-blackwell --device cpu
+
+# --------------------------------------------------------- per-machine (GPU) prototype ---
+
+# Train on <arch> (cpu | rtx | hopper) into runs/<arch>; extra args (e.g. --out, --steps) go to cs13.train
+train arch *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{_helpers}}
+    run_in "$(train_env {{arch}})" python -m cs13.train --arch {{arch}} --out {{runs}}/{{arch}} {{args}}
+
+# Export weights trained on <source> for <target>, with torch 2.14 (primary path; runs on CPU)
+export source target weights out *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{_helpers}}
+    run_in "${INFER_ENV:-infer-cpu}" python -m cs13.export --source-arch {{source}} --target-arch {{target}} \
+        --weights {{weights}} --out {{out}} {{args}}
+
+# Same as export, but with the training torch (2.16) -- does the artifact still load in 2.14?
+export-latest source target weights out *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{_helpers}}
+    run_in "${TRAIN_ENV:-train-cpu}" python -m cs13.export --source-arch {{source}} --target-arch {{target}} \
+        --weights {{weights}} --out {{out}} {{args}}
+
+# Load an exported artifact on <arch> and verify it (compat rules, device, numerics, latency)
+import arch exported *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{_helpers}}
+    run_in "$(infer_env {{arch}})" python -m cs13.verify --arch {{arch}} {{args}} {{exported}}
+
+# Autoregressive forecasts with an exported artifact on <arch>
+inference arch exported *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{_helpers}}
+    run_in "$(infer_env {{arch}})" python -m cs13.inference --arch {{arch}} {{args}} {{exported}}
+
+# Only run the compatibility checker on a .pt2 for <arch> (torch 2.14, CPU)
+check arch pt2:
+    UV_PROJECT_ENVIRONMENT=.venvs/infer-cpu uv run --quiet --extra infer-cpu python -m cs13.compat --arch {{arch}} {{pt2}}
+
+# Regenerate the torch 2.14 aten op inventory used by the checker
+ops-inventory:
+    UV_PROJECT_ENVIRONMENT=.venvs/infer-cpu uv run --quiet --extra infer-cpu python -m cs13.compat --dump-ops
+
+# Remove artifacts, caches and environments
+clean:
+    rm -rf {{runs}} {{exported}} .venvs .venv .pytest_cache .ruff_cache
+    find . -name __pycache__ -type d -prune -exec rm -rf {} +
