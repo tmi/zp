@@ -1,0 +1,86 @@
+[project]
+name = "cs13-torch-portability"
+version = "0.1.0"
+description = "Case study: portability of torch weather models between GPU generations (Hopper -> Volta / Blackwell)"
+readme = "readme.md"
+requires-python = "==3.12.*"
+dependencies = [
+    "numpy>=2.0",
+    "xarray>=2025.1",
+    "scipy>=1.14",
+    "safetensors>=0.5",
+]
+
+[project.optional-dependencies]
+# Training environments -- most recent torch.
+train-cpu = ["torch==2.16.0"]
+train-cu132 = ["torch==2.16.0"]
+# Inference / export environments -- torch 2.14, last release supporting Volta (sm_70).
+infer-cpu = ["torch==2.14.1"]
+infer-cu126 = ["torch==2.14.1"]
+infer-cu130 = ["torch==2.14.1"]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "ruff==0.17.8",
+    "ty==1.5.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.20"]
+build-backend = "uv_build"
+
+[tool.uv]
+environments = ["sys_platform == 'linux'"]
+conflicts = [
+    [
+        { extra = "train-cpu" },
+        { extra = "train-cu132" },
+        { extra = "infer-cpu" },
+        { extra = "infer-cu126" },
+        { extra = "infer-cu130" },
+    ],
+]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "train-cpu" },
+    { index = "pytorch-cpu", extra = "infer-cpu" },
+    { index = "pytorch-cu132", extra = "train-cu132" },
+    { index = "pytorch-cu126", extra = "infer-cu126" },
+    { index = "pytorch-cu130", extra = "infer-cu130" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+log_level = "INFO"
+
+[tool.uv.build-backend]
+module-name = "cs13"

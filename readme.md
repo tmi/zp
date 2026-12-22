@@ -47,3 +47,7 @@
 ## CS12 uv.lock security scan
 * Status: Incubating
 * Summary: A bash script that scans all `uv.lock` files in a git repo (or a single one), flagging packages that are too new (respecting `exclude-newer-span`) or that have known vulnerabilities according to the OSV API. On non-main branches it only checks packages changed relative to `main`/`master`.
+
+## CS13 Torch Portability
+* Status: Incubating
+* Summary: A toy ML weather forecasting pipeline (synthetic ERA5-like data, anemoi-style graph encoder/transformer processor) used to study moving torch models between GPU generations: training with torch 2.16 on Hopper (bf16, FP8, flash attention) and serving a `torch.export` artifact with torch 2.14 on Volta or DGX Spark. It features a per-architecture model factory, export-time fixes (FP8→Linear, bf16→fp16, runtime-selected SDPA backend), a heuristic ExportedProgram compatibility checker, and just recipes for CPU validation and per-machine GPU runs.
